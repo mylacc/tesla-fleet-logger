@@ -4,7 +4,8 @@ import json
 import time
 import base64
 import hashlib
-import keyring
+import token_store
+from token_store import KeychainAccessDenied
 from requests_oauthlib import OAuth2Session
 from datetime import datetime, timedelta
 from dashboard_builder import generate_dashboard_html
@@ -83,32 +84,33 @@ APP_USER_AGENT = 'TeslaApp/4.10.0'
 
 def save_token(token):
     try:
-        keyring.set_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, json.dumps(token))
+        token_store.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, json.dumps(token))
         print("DEBUG: Token securely updated and saved in system keychain.")
+        if os.path.exists(TOKEN_FILE):
+            os.remove(TOKEN_FILE)
     except Exception as e:
         print(f"DEBUG: Failed to save token to system keychain: {e}")
-        # Fallback to local file if keyring fails (e.g. headless/non-interactive server environments)
-        with open(TOKEN_FILE, 'w') as f:
+        # Fallback to a local file (e.g. over SSH, where the keychain is locked)
+        # so a refreshed token is never lost. The next run migrates it.
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
             json.dump(token, f)
         print("DEBUG: Token saved to local file (fallback).")
 
-def load_token():
-    # 1. Try loading from macOS/System Keychain first
-    try:
-        token_data = keyring.get_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        if token_data:
-            return json.loads(token_data)
-    except Exception as e:
-        print(f"DEBUG: Failed to read from system keychain: {e}")
+# Set when the keychain holds a token that could not be read, so main() can
+# tell "never logged in" apart from "keychain refused".
+KEYCHAIN_READ_ERROR = None
 
-    # 2. Fallback to existing local file (migration flow)
+def load_token():
+    global KEYCHAIN_READ_ERROR
+    # 1. A local file is newer than the keychain (it is only written when
+    #    saving to the keychain failed), so prefer it and migrate it.
     if os.path.exists(TOKEN_FILE):
         try:
             with open(TOKEN_FILE, 'r') as f:
                 token = json.load(f)
-            # Migrate to Keychain if possible
             try:
-                keyring.set_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, json.dumps(token))
+                token_store.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, json.dumps(token))
                 os.remove(TOKEN_FILE)
                 print("DEBUG: Successfully migrated local plaintext token file to secure system keychain.")
             except Exception as e:
@@ -116,11 +118,20 @@ def load_token():
             return token
         except Exception as e:
             print(f"DEBUG: Failed to read local token file: {e}")
+
+    # 2. The keychain
+    try:
+        token_data = token_store.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+        if token_data:
+            return json.loads(token_data)
+    except Exception as e:
+        KEYCHAIN_READ_ERROR = e
+        print(f"DEBUG: Failed to read from system keychain: {e}")
     return None
 
 def delete_token():
     try:
-        keyring.delete_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+        token_store.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
         print("DEBUG: Deleted invalid token from system keychain.")
     except Exception as e:
         print(f"DEBUG: Failed to delete token from system keychain: {e}")
@@ -177,6 +188,18 @@ def main():
 
     # --- AUTHENTICATION ---
     if not token:
+        if not sys.stdin.isatty():
+            # Unattended run (launchd, cron): nobody can complete a login, so
+            # stop here with the reason instead of waiting for input.
+            if KEYCHAIN_READ_ERROR is not None:
+                print("ERROR: The saved token is in the keychain but could not be read "
+                      f"without a confirmation dialog ({KEYCHAIN_READ_ERROR}).")
+                print("Fix: run '.venv/bin/python tesla_gem.py' once in Terminal on this Mac "
+                      "and answer the keychain dialog with Always Allow (or log in again).")
+            else:
+                print("ERROR: No saved Tesla token. Run '.venv/bin/python tesla_gem.py' once "
+                      "in Terminal to log in.")
+            sys.exit(2)
         print("No cached token found. Starting OAuth 2.0 authorization flow...")
         code_verifier = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b'=')
         unencoded_digest = hashlib.sha256(code_verifier).digest()
