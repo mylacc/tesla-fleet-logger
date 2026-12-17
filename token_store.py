@@ -74,15 +74,17 @@ def set(service, account, value):
     # created by /usr/bin/security and trusts it. Updating an item that an
     # older program created would need that program's permission.
     delete(service, account)
-    # Interactive mode reads the command from stdin, which keeps the secret
-    # out of the process list; hex (-X) avoids any quoting of the JSON.
-    cmd = (f"add-generic-password -s {service} -a {account} "
-           f"-T {SECURITY} -X {value.encode().hex()}\n")
-    r = _run(['-i'], stdin=cmd)
-    if r.returncode != 0 or 'error' in (r.stdout + r.stderr).lower():
-        raise KeychainError((r.stderr or r.stdout).strip() or f"exit code {r.returncode}")
-    if not _exists(service, account):
-        raise KeychainError("item was not created")
+    # Hex (-X) avoids any quoting of the JSON. Interactive mode (security -i)
+    # would keep the value out of the process list, but it silently cuts
+    # lines at about 4 KB, which truncates a Tesla token, so the value goes
+    # on the command line for the few milliseconds the call takes.
+    r = _run(['add-generic-password', '-s', service, '-a', account,
+              '-T', SECURITY, '-X', value.encode().hex()])
+    if r.returncode != 0:
+        raise KeychainError(r.stderr.strip() or f"exit code {r.returncode}")
+    # Read it back so a cut or mangled value is caught now, not on the next run.
+    if get(service, account) != value:
+        raise KeychainError("value read back from the keychain does not match")
 
 
 def delete(service, account):
